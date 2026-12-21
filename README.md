@@ -1,6 +1,6 @@
 # Codex WebUI
 
-Free, self-hosted browser UI for Codex on **your** machine. Uses the official `codex app-server` protocol. Designed for private access (Tailscale or localhost) — not the public internet.
+Free, self-hosted browser UI and Modex backend for Codex and Kimi Code on **your** machine. Codex uses the official `codex app-server` protocol; Modex's Kimi provider uses the authenticated loopback `kimi web` API. Designed for private access (Tailscale or localhost) — not the public internet.
 
 **Free forever.** No paid tier, no feature unlocks. Optional one-time tips via [agentmediatools.com/tip](https://agentmediatools.com/tip) if it helps.
 
@@ -49,6 +49,7 @@ Prerequisites:
 
 - Node.js 20+
 - Working `codex` CLI / app-server
+- Working, authenticated `kimi` CLI 2.7+ for Modex's optional Kimi provider
 - Tailscale optional (recommended for phone / other devices)
 
 ```bash
@@ -72,6 +73,12 @@ systemctl --user status codex-webui
 systemctl --user restart codex-webui
 journalctl --user -u codex-webui -f
 ```
+
+## Modex Kimi provider
+
+The service starts `kimi web --port 0 --json --no-open` on loopback and keeps its in-memory bearer token inside the server. Modex selects Codex or Kimi with the authenticated `provider` field/query parameter; existing clients default to Codex. Both providers share the WebUI password, cookie, origin checks, workspace restrictions, and private server route. Kimi questions that require structured answers still need the Kimi CLI; decision-shaped approvals are supported.
+
+`KIMI_PORT` can request a fixed loopback port instead of the default ephemeral port. Stop the WebUI service before stopping a running turn so Kimi can persist its session state.
 
 ## Development
 

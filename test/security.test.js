@@ -77,7 +77,8 @@ test('completed streamed replies survive delayed thread-history persistence', ()
 
 test('refresh reconnects SSE immediately and restores active plan events', () => {
   assert.match(server, /this\.recentEvents = \[\]/);
-  assert.match(server, /recentEvents: bridge\.recentEvents/);
+  assert.match(server, /bridge\.recentEvents\.map/);
+  assert.match(server, /kimi\.recentEvents\.map/);
   assert.match(app, /reconnectEvents/);
   assert.match(app, /connectEvents\(\);\s*request\('\/api\/status'\)/);
   assert.match(app, /for \(const entry of replay\) handleCodexEvent\(entry\.event\)/);

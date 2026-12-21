@@ -8,6 +8,7 @@ const os = require('node:os');
 const readline = require('node:readline');
 const { spawn } = require('node:child_process');
 const { archiveBatch } = require('./archive-batch');
+const { KimiBridge } = require('./kimi-bridge');
 
 const PROJECT_ROOT = __dirname;
 const PUBLIC_ROOT = path.join(PROJECT_ROOT, 'public');
@@ -452,6 +453,13 @@ function broadcast(payload) {
 }
 
 const bridge = new CodexBridge();
+const kimi = new KimiBridge({ cwd: WORKSPACE_ROOT, broadcast });
+
+function agentProvider(value) {
+  if (!value) return 'codex';
+  if (value === 'codex' || value === 'kimi') return value;
+  throw Object.assign(new Error('Unsupported agent provider'), { status: 400 });
+}
 
 function listWorkspaces() {
   const entries = fs.readdirSync(WORKSPACE_ROOT, { withFileTypes: true })
@@ -536,11 +544,18 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
   if (pathname === '/api/session' && req.method === 'GET') return json(res, 200, { authenticated: true, workspaceRoot: WORKSPACE_ROOT });
   if (pathname === '/api/workspaces' && req.method === 'GET') return json(res, 200, { workspaces: listWorkspaces() });
   if (pathname === '/api/status' && req.method === 'GET') {
+    const provider = agentProvider(searchParams.get('provider'));
+    if (provider === 'kimi') {
+      await kimi.ready;
+      return json(res, 200, { ok: true, provider, kimi: 'connected', host: HOST, workspaceRoot: WORKSPACE_ROOT, executionMode: EXECUTION_MODE });
+    }
     await bridge.ready;
-    return json(res, 200, { ok: true, codex: 'connected', host: HOST, workspaceRoot: WORKSPACE_ROOT, executionMode: EXECUTION_MODE });
+    return json(res, 200, { ok: true, provider, codex: 'connected', host: HOST, workspaceRoot: WORKSPACE_ROOT, executionMode: EXECUTION_MODE });
   }
   if (pathname === '/api/activity' && req.method === 'GET') {
-    return json(res, 200, { activeThreads: [...bridge.activeThreads.values()] });
+    const provider = agentProvider(searchParams.get('provider'));
+    const activeThreads = provider === 'kimi' ? [...kimi.activeThreads.values()] : [...bridge.activeThreads.values()];
+    return json(res, 200, { activeThreads });
   }
   if (pathname === '/api/events' && req.method === 'GET') {
     res.writeHead(200, secureHeaders({
@@ -552,9 +567,18 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
     try { res.socket?.setNoDelay?.(true); } catch { /* ignore */ }
     res.write(`data: ${JSON.stringify({
       type: 'connected',
-      pendingRequests: [...bridge.serverRequests.values()],
-      activeThreads: [...bridge.activeThreads.values()],
-      recentEvents: bridge.recentEvents.filter((entry) => entry.at > Date.now() - 10 * 60 * 1000),
+      pendingRequests: [
+        ...[...bridge.serverRequests.values()].map((request) => ({ ...request, provider: 'codex' })),
+        ...kimi.serverRequests.values(),
+      ],
+      activeThreads: [
+        ...[...bridge.activeThreads.values()].map((thread) => ({ ...thread, provider: 'codex' })),
+        ...kimi.activeThreads.values(),
+      ],
+      recentEvents: [
+        ...bridge.recentEvents.map((entry) => ({ ...entry, provider: 'codex' })),
+        ...kimi.recentEvents.map((entry) => ({ ...entry, provider: 'kimi' })),
+      ].filter((entry) => entry.at > Date.now() - 10 * 60 * 1000),
     })}\n\n`);
     sseClients.add(res);
     const heartbeat = setInterval(() => {
@@ -571,6 +595,11 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
     return;
   }
   if (pathname === '/api/threads' && req.method === 'GET') {
+    const provider = agentProvider(searchParams.get('provider'));
+    if (provider === 'kimi') {
+      const result = await kimi.listThreads(searchParams.get('archived') === 'true', searchParams.get('cursor') || undefined);
+      return json(res, 200, result);
+    }
     const result = await bridge.request('thread/list', {
       limit: 100, sortKey: 'updated_at', sortDirection: 'desc',
       archived: searchParams.get('archived') === 'true',
@@ -585,12 +614,20 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
       return json(res, 400, { error: 'Provide 1–500 thread IDs' });
     }
     const threadIds = [...new Set(body.threadIds)];
+    if (agentProvider(body.provider) === 'kimi') {
+      const result = await kimi.archive(threadIds, true);
+      return json(res, 200, result);
+    }
     const result = await archiveBatch(threadIds, (threadId) => bridge.request('thread/archive', { threadId }));
     return json(res, 200, result);
   }
   if (pathname === '/api/threads' && req.method === 'POST') {
     const body = await readJson(req);
     const cwd = allowedWorkspace(body.cwd || WORKSPACE_ROOT);
+    if (agentProvider(body.provider) === 'kimi') {
+      const result = await kimi.createThread(cwd, body.permissionMode);
+      return json(res, 201, result);
+    }
     const permissions = permissionPreset(body.permissionMode, cwd);
     const result = await bridge.request('thread/start', {
       cwd,
@@ -606,7 +643,12 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
   }
   const threadMatch = pathname.match(/^\/api\/threads\/([^/]+)$/);
   if (threadMatch && req.method === 'GET') {
-    const params = { threadId: decodeURIComponent(threadMatch[1]), includeTurns: true };
+    const threadId = decodeURIComponent(threadMatch[1]);
+    if (agentProvider(searchParams.get('provider')) === 'kimi') {
+      const result = await kimi.readThread(threadId);
+      return json(res, 200, result);
+    }
+    const params = { threadId, includeTurns: true };
     let result;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
@@ -631,6 +673,20 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
       return json(res, 400, { error: 'Message or attachment required' });
     }
     if (body.cwd) allowedWorkspace(body.cwd);
+    if (agentProvider(body.provider) === 'kimi') {
+      const validatedAttachments = attachments.map((attachment) => {
+        const resolved = allowedUpload(attachment?.path);
+        return {
+          path: resolved,
+          name: String(attachment?.name || path.basename(resolved)).slice(0, 180),
+          mimeType: String(attachment?.mimeType || mimeFor(resolved)).slice(0, 200),
+          size: fs.statSync(resolved).size,
+          isImage: IMAGE_TYPES.has(path.extname(resolved).toLowerCase()),
+        };
+      });
+      const result = await kimi.send(threadId, body, validatedAttachments);
+      return json(res, 202, result);
+    }
     try { await bridge.request('thread/resume', { threadId }); } catch (error) {
       // A newly created thread has no rollout to resume until its first turn is stored.
       if (!/already|active|loaded|no rollout found/i.test(error.message)) throw error;
@@ -700,6 +756,13 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
     const threadId = decodeURIComponent(commandMatch[1]);
     const action = decodeURIComponent(commandMatch[2]);
     const body = await readJson(req, 16 * 1024);
+    if (agentProvider(body.provider) === 'kimi') {
+      if (action === 'rename' && (!String(body.name || '').trim() || String(body.name).trim().length > 120)) {
+        return json(res, 400, { error: 'Name must be 1–120 characters' });
+      }
+      const result = await kimi.command(threadId, action, { ...body, name: String(body.name || '').trim() });
+      return json(res, 200, result || { ok: true });
+    }
     let result;
     if (action === 'compact') {
       result = await bridge.request('thread/compact/start', { threadId });
@@ -726,8 +789,14 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
   }
   const interruptMatch = pathname.match(/^\/api\/threads\/([^/]+)\/turns\/([^/]+)\/interrupt$/);
   if (interruptMatch && req.method === 'POST') {
+    const body = await readJson(req);
+    const threadId = decodeURIComponent(interruptMatch[1]);
+    if (agentProvider(body.provider) === 'kimi') {
+      const result = await kimi.interrupt(threadId);
+      return json(res, 200, result || { ok: true });
+    }
     const result = await bridge.request('turn/interrupt', {
-      threadId: decodeURIComponent(interruptMatch[1]),
+      threadId,
       turnId: decodeURIComponent(interruptMatch[2]),
     });
     return json(res, 200, result);
@@ -736,13 +805,21 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
   if (approvalMatch && req.method === 'POST') {
     const body = await readJson(req);
     if (!['accept', 'acceptForSession', 'decline', 'cancel'].includes(body.decision)) return json(res, 400, { error: 'Invalid decision' });
-    bridge.respond(decodeURIComponent(approvalMatch[1]), { decision: body.decision });
+    const requestId = decodeURIComponent(approvalMatch[1]);
+    if (agentProvider(body.provider) === 'kimi') {
+      await kimi.decide(requestId, body.decision);
+      return json(res, 200, { ok: true });
+    }
+    bridge.respond(requestId, { decision: body.decision });
     return json(res, 200, { ok: true });
   }
 
   // Codex account rate limits (weekly / rolling windows from ChatGPT account)
   if (pathname === '/api/account/rate-limits' && req.method === 'GET') {
     try {
+      if (agentProvider(searchParams.get('provider')) === 'kimi') {
+        return json(res, 200, await kimi.rateLimits());
+      }
       const result = await bridge.request('account/rateLimits/read', {});
       return json(res, 200, { ok: true, ...result });
     } catch (error) {
@@ -871,6 +948,7 @@ server.listen(PORT, HOST, () => {
 function shutdown() {
   server.close();
   if (bridge.proc && !bridge.proc.killed) bridge.proc.kill('SIGTERM');
+  kimi.stop();
   setTimeout(() => process.exit(0), 1000).unref();
 }
 process.on('SIGINT', shutdown);
