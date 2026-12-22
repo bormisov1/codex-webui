@@ -648,14 +648,18 @@ async function api(req, res, pathname, searchParams = new URLSearchParams()) {
       const result = await kimi.readThread(threadId);
       return json(res, 200, result);
     }
-    const params = { threadId, includeTurns: true };
+    // codex >= 0.174 deprecated includeTurns full-history hydration for paginated
+    // threads; when turns are not embedded, page them via thread/turns/list.
     let result;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        result = await bridge.request('thread/read', params);
+        result = await bridge.request('thread/read', { threadId, includeTurns: true });
+        if (!result || !result.thread || Array.isArray(result.thread.turns)) break;
+        const turns = await bridge.request('thread/turns/list', { threadId });
+        result = { ...result, thread: { ...result.thread, turns: turns.data || [] } };
         break;
       } catch (error) {
-        if (!/rollout.*empty|failed to load thread history/i.test(error.message) || attempt === 4) throw error;
+        if (!/rollout.*empty|failed to load thread history|list_turns/i.test(error.message) || attempt === 4) throw error;
         await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
       }
     }
